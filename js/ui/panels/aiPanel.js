@@ -1,7 +1,13 @@
 /**
- * aiPanel.js — AI Director panel:
- * 1) Analyze audio via Gemini  2) Scene list with scores + Improve Scene
- * 3) Materials Needed queue (Search / Upload / Skip)  4) Generate Timeline
+ * aiPanel.js — THE unified AI Director panel.
+ * ONE director = video editor + SFX/VFX director + music director:
+ * 1) "Full Analysis" — a single pass that analyzes the video, plans ALL
+ *    effects/SFX/camera/grade (so nothing is layered twice), composes the
+ *    synced music prompt, and turns every need (images, videos, SFX, the
+ *    generated song) into ONE materials request list.
+ * 2) User resolves the request cards (Search / Upload / Extract / Skip).
+ * 3) "Execute" — builds the complete edit in one shot: timeline + effects
+ *    + SFX + color grade + music, as ONE undo step. Everything editable.
  */
 import { el, fmtDur } from '../../utils.js';
 import { t } from '../../i18n.js';
@@ -14,20 +20,21 @@ import { aiPickSegment, extractAudioAsset, captureFrameAsset, saveVideoSegmentAs
 import { db, assetUrl } from '../../services/db.js';
 import { toast, pickFiles, stars } from '../components.js';
 import { renderFxSection, openMusicDirectorDialog } from './fxPanel.js';
-import { analyzeFx, applyFxPlan } from '../../services/fxDirector.js';
+import { analyzeFx, applyFxPlan, findSfxAsset } from '../../services/fxDirector.js';
 import { generateMusicDirectorPrompt } from '../../services/musicDirector.js';
 
 let busy = false;
+let busyLabel = '';
 
 export function renderAiPanel(host, ctx2) {
   host.innerHTML = '';
   const p = state.project;
   const a = p?.aiAnalysis;
 
-  /* ---------- analyze button ---------- */
+  /* ---------- unified analyze button (video + fx + music in ONE pass) ---------- */
   const analyzeBtn = el('button', { class: 'btn btn-primary btn-block', disabled: busy },
     el('i', { class: `fa-solid ${busy ? 'fa-spinner spin' : 'fa-wand-magic-sparkles'}` }),
-    busy ? t('analyzing') : t('analyzeAudio'));
+    busy ? (busyLabel || t('analyzing')) : t('analyzeFull'));
   analyzeBtn.onclick = () => runAnalysis(host, ctx2);
   host.append(analyzeBtn);
 
@@ -55,6 +62,35 @@ export function renderAiPanel(host, ctx2) {
         el('span', { class: 'scene-title' }, '🪝 ', t('hook')), stars(a.hook.strength || 3)),
       a.hook.suggestion && (a.hook.strength || 3) < 4
         ? el('p', { style: { fontSize: '11px', color: 'var(--orange)' } }, '💡 ', a.hook.suggestion) : ''));
+  }
+
+  /* ---------- planned FX + music summary (from the same analysis pass) ---------- */
+  if (p.fxPlan?.events?.length) {
+    const fxN = p.fxPlan.events.reduce((n, ev) => n + (ev.effects?.length || 0) + (ev.camera ? 1 : 0), 0);
+    const sfxN = p.fxPlan.events.reduce((n, ev) => n + (ev.sfx?.length || 0), 0);
+    host.append(el('div', { class: 'scene-card' },
+      el('div', { class: 'scene-head' },
+        el('span', { class: 'scene-title' }, '✨ ', t('fxPlanReady'))),
+      el('div', { class: 'scene-meta' },
+        el('span', { class: 'chip' }, `${fxN} VFX`),
+        el('span', { class: 'chip' }, `${sfxN} SFX`),
+        p.fxPlan.colorGrade && p.fxPlan.colorGrade !== 'none'
+          ? el('span', { class: 'chip purpose' }, `🎨 ${p.fxPlan.colorGrade}`) : ''),
+      p.fxPlan.summary ? el('p', { style: { fontSize: '11px', color: 'var(--text-2)', marginTop: '5px' } }, p.fxPlan.summary) : ''));
+  }
+  if (p.musicDirectorResult) {
+    const m = p.musicDirectorResult;
+    const promptBtn = el('button', { class: 'btn btn-sm' },
+      el('i', { class: 'fa-solid fa-music' }), ' ', t('viewMusicPrompt'));
+    promptBtn.onclick = () => openMusicDirectorDialog(m);
+    host.append(el('div', { class: 'scene-card' },
+      el('div', { class: 'scene-head' },
+        el('span', { class: 'scene-title' }, '🎵 ', m.title || t('musicDirector'))),
+      el('div', { class: 'scene-meta' },
+        el('span', { class: 'chip' }, m.genre || ''),
+        el('span', { class: 'chip' }, `${m.bpm || ''} BPM`),
+        el('span', { class: 'chip' }, `${m.duration || ''}s`)),
+      el('div', { style: { marginTop: '6px' } }, promptBtn)));
   }
 
   /* ---------- materials queue ---------- */
@@ -147,6 +183,12 @@ export function renderAiPanel(host, ctx2) {
         }
       };
 
+      // generated-song request card → button to view the AI-composed prompt
+      const promptViewBtn = m.fromMusicDirector && p.musicDirectorResult
+        ? el('button', { class: 'btn btn-sm', onclick: () => openMusicDirectorDialog(p.musicDirectorResult) },
+            el('i', { class: 'fa-solid fa-music' }), ' ', t('viewMusicPrompt'))
+        : null;
+
       const skipBtn = el('button', { class: 'btn btn-sm btn-ghost' }, t('skip'));
       skipBtn.onclick = async () => {
         pushHistory('Skip material');
@@ -168,16 +210,17 @@ export function renderAiPanel(host, ctx2) {
             el('div', { class: 'row', style: { justifyContent: 'space-between', marginBottom: '4px' } },
               el('span', { class: 'chip purpose' }, m.type), statusChip),
             el('p', { style: { fontSize: '11px', color: 'var(--text-1)', lineHeight: '1.5', userSelect: 'text' } }, m.description || ''))),
-        el('div', { class: 'row', style: { marginTop: '8px', gap: '5px', flexWrap: 'wrap' } }, searchBtn, uploadBtn, extractBtn, skipBtn),
+        el('div', { class: 'row', style: { marginTop: '8px', gap: '5px', flexWrap: 'wrap' } },
+          ...(promptViewBtn ? [promptViewBtn] : []), searchBtn, uploadBtn, extractBtn, skipBtn),
       ));
     }
 
-    /* ---------- generate FULL edit: timeline + VFX/SFX + music (one director) ---------- */
+    /* ---------- EXECUTE: build the whole edit from the saved plan ---------- */
     const genBtn = el('button', {
       class: 'btn btn-primary btn-block', disabled: !requiredReady,
       style: { marginTop: '6px', marginBottom: '12px' },
-    }, el('i', { class: 'fa-solid fa-bolt' }), t('generateFullEdit'));
-    genBtn.onclick = () => runFullEdit(genBtn, ctx2);
+    }, el('i', { class: 'fa-solid fa-bolt' }), t('executeEdit'));
+    genBtn.onclick = () => runExecute(genBtn, host, ctx2);
     host.append(genBtn);
   }
 
@@ -220,53 +263,36 @@ export function renderAiPanel(host, ctx2) {
 }
 
 /* ============================================================
- * THE unified director run — one click, three passes:
- * 1) build the timeline from the analysis (clips, captions, b-roll…)
- * 2) SFX & VFX director: detect events → auto-apply effects, SFX, camera,
- *    color grade (everything lands as editable clips, one undo step)
- * 3) Music director: timeline-aware synced music prompt (saved + shown)
+ * EXECUTE — builds the COMPLETE edit from the plan produced by the ONE
+ * unified analysis. NO new AI calls, NO re-analysis (so effects are never
+ * planned twice or stacked on top of old ones):
+ *   timeline (clips/captions/b-roll/music track) + planned VFX/SFX/camera
+ *   + color grade — applied together as ONE undo step.
  * ============================================================ */
-async function runFullEdit(btn, ctx2) {
+async function runExecute(btn, host, ctx2) {
   const p = state.project;
-  const step = (icon, label) => { btn.innerHTML = `<i class="fa-solid ${icon} spin"></i> ${label}`; };
   btn.disabled = true;
+  btn.innerHTML = `<i class="fa-solid fa-spinner spin"></i> ${t('executing')}`;
   try {
-    /* -- 1: timeline -- */
-    step('fa-spinner', t('dirStepTimeline'));
     await saveProject(true); // save before generation
+
+    // 1) timeline — generateTimeline() removes previous AI clips first,
+    //    so re-executing never duplicates or stacks anything
     generateTimeline();
-    await saveProject(true);
-    ctx2?.renderFrame?.();
 
-    /* -- 2: VFX / SFX / camera / grade (needs API key) -- */
-    if (settings.apiKey) {
-      step('fa-spinner', t('dirStepFx'));
-      try {
-        const plan = await analyzeFx();
-        const events = plan.events.filter(ev => ev.confidence >= 0.5);
-        if (events.length) {
-          const { fxCount, sfxCount, missingSfx } = await applyFxPlan(events, {
-            applySfx: true, applyGrade: plan.colorGrade !== 'none', colorGrade: plan.colorGrade,
-          });
-          toast(`✓ ${fxCount} VFX · ${sfxCount} SFX${plan.colorGrade !== 'none' ? ' · 🎨 ' + plan.colorGrade : ''}`, 'success');
-          if (missingSfx.length) {
-            toast(`${t('sfxMissing')}: ${missingSfx.map(m => m.tags.join('/')).slice(0, 4).join(' · ')}`, 'warn');
-          }
-        }
-        ctx2?.renderFrame?.();
-      } catch (e) {
-        toast(`FX: ${String(e.message).slice(0, 100)}`, 'warn');
-      }
-
-      /* -- 3: music prompt (timeline-aware, after fx exist) -- */
-      step('fa-spinner', t('dirStepMusic'));
-      try {
-        const music = await generateMusicDirectorPrompt();
-        p.musicDirectorResult = music;
-        markDirty();
-        openMusicDirectorDialog(music);
-      } catch (e) {
-        toast(`🎵 ${String(e.message).slice(0, 100)}`, 'warn');
+    // 2) planned effects/SFX/camera/grade from the SAME analysis pass
+    //    (skipHistory → the whole execute is one undo step)
+    if (p.fxPlan?.events?.length) {
+      const events = p.fxPlan.events.filter(ev => ev.confidence >= 0.4);
+      const { fxCount, sfxCount, missingSfx } = await applyFxPlan(events, {
+        applySfx: true,
+        applyGrade: p.fxPlan.colorGrade !== 'none',
+        colorGrade: p.fxPlan.colorGrade,
+        skipHistory: true,
+      });
+      toast(`✓ ${fxCount} VFX · ${sfxCount} SFX${p.fxPlan.colorGrade !== 'none' ? ' · 🎨 ' + p.fxPlan.colorGrade : ''}`, 'success');
+      if (missingSfx.length) {
+        toast(`${t('sfxMissing')}: ${missingSfx.map(m => m.tags.join('/')).slice(0, 4).join(' · ')}`, 'warn');
       }
     }
 
@@ -276,7 +302,7 @@ async function runFullEdit(btn, ctx2) {
     toast(String(e.message).slice(0, 140), 'error');
   } finally {
     btn.disabled = false;
-    btn.innerHTML = `<i class="fa-solid fa-bolt"></i> ${t('generateFullEdit')}`;
+    btn.innerHTML = `<i class="fa-solid fa-bolt"></i> ${t('executeEdit')}`;
     ctx2?.renderFrame?.();
     emit('timeline');
   }
@@ -290,17 +316,26 @@ function iconForType(type) {
   }[type] || 'fa-file';
 }
 
-/* ---------------- analysis flow ---------------- */
+/* ============================================================
+ * THE unified analysis — ONE button, ONE director, ONE pass:
+ * 1/3 video analysis (transcript, scenes, hook, materials)
+ * 2/3 SFX & VFX plan (effects, camera, grade — planned ONCE, stored,
+ *     applied later on Execute so nothing ever stacks twice)
+ * 3/3 music composition synced to the planned edit
+ * Then every need becomes ONE requests list: images, videos, missing
+ * SFX, and the generated song — resolve them, then press Execute.
+ * ============================================================ */
 async function runAnalysis(host, ctx2) {
   const p = state.project;
   if (!settings.apiKey) return toast(t('needApiKey'), 'warn');
   if (!p.vtuber.assetId) return toast(t('needVtuber'), 'warn');
   if (busy) return;
   busy = true;
-  renderAiPanel(host, ctx2);
+  const stage = (label) => { busyLabel = label; renderAiPanel(host, ctx2); };
   try {
+    /* ---- 1/3 video analysis ---- */
+    stage(t('anStepVideo'));
     const asset = await db.getAsset(p.vtuber.assetId);
-    toast(t('analyzing'), 'info');
     // cache: reuse previous extraction if same asset
     const cacheKey = `audio_${p.vtuber.assetId}`;
     let audio = await db.kvGet(cacheKey);
@@ -308,22 +343,68 @@ async function runAnalysis(host, ctx2) {
       audio = await extractAudio(asset.blob);
       await db.kvSet(cacheKey, audio);
     }
-    toast(t('aiWorking'), 'info', 'fa-robot');
     const analysis = await analyzeAudio(audio.blob, audio.mime);
     if (!analysis.totalDuration) analysis.totalDuration = audio.duration;
     pushHistory('AI Analysis');
     p.aiAnalysis = analysis;
     p.materials = analysis.materials || [];
+    p.fxPlan = null;
+    p.musicDirectorResult = null;
     markDirty();
+
+    /* ---- 2/3 effects & sound design plan (same pass, planned once) ---- */
+    stage(t('anStepFx'));
+    try {
+      const plan = await analyzeFx();
+      p.fxPlan = plan;
+      // SFX the plan needs but the library doesn't have → request cards
+      let sfxIdx = 0;
+      for (const ev of plan.events) {
+        for (const s of ev.sfx || []) {
+          const found = await findSfxAsset(s.tags || []);
+          if (found) continue;
+          const id = `mat_sfx_${sfxIdx++}`;
+          s.materialId = id;
+          p.materials.push({
+            id, type: 'sfx', priority: 'optional', status: 'waiting', assetId: null,
+            description: `SFX: ${(s.tags || []).join(', ')} — ${s.reason || ev.label}`,
+            searchQueries: { google: `${(s.tags || []).join(' ')} sound effect free download` },
+          });
+        }
+      }
+      markDirty();
+    } catch (e) {
+      toast(`FX: ${String(e.message).slice(0, 100)}`, 'warn');
+    }
+
+    /* ---- 3/3 music composition (synced to the planned edit) ---- */
+    stage(t('anStepMusic'));
+    try {
+      const music = await generateMusicDirectorPrompt({ fxPlan: p.fxPlan });
+      p.musicDirectorResult = music;
+      // the generated song = a request card like everything else
+      if (!(p.materials || []).some(m => m.fromMusicDirector)) {
+        p.materials.push({
+          id: 'mat_music_director', type: 'music', priority: 'optional',
+          status: 'waiting', assetId: null, fromMusicDirector: true,
+          description: `🎵 ${music.title || 'Music'} — ${music.genre || ''} · ${music.bpm || ''} BPM · ${music.duration || ''}s`,
+          searchQueries: { google: 'suno ai music generator' },
+        });
+      }
+      markDirty();
+    } catch (e) {
+      toast(`🎵 ${String(e.message).slice(0, 100)}`, 'warn');
+    }
+
     await saveProject(true);
     // cache analysis
     await db.kvSet(`analysis_${p.id}`, { time: Date.now(), analysis });
-    toast('✓ AI Director', 'success');
+    toast('✓ ' + t('analysisDone'), 'success');
   } catch (e) {
     console.error(e);
     toast(e.message === 'NO_API_KEY' ? t('needApiKey') : `${t('apiFail')}: ${String(e.message).slice(0, 140)}`, 'error');
   } finally {
-    busy = false;
+    busy = false; busyLabel = '';
     renderAiPanel(host, ctx2);
     emit('project');
   }

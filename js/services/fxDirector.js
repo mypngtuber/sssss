@@ -19,8 +19,21 @@ import { isCameraFx } from '../engine/effects.js';
  * ============================================================ */
 function fxContext() {
   const p = state.project;
-  const captions = p.clips.filter(c => c.trackId === 'captions' && c.text)
+  let captions = p.clips.filter(c => c.trackId === 'captions' && c.text)
     .map(c => ({ t: +c.start.toFixed(1), d: +c.duration.toFixed(1), text: c.text }));
+  // pre-timeline fallback: build caption lines from the analysis transcript,
+  // so the FX plan can be produced in the SAME unified analysis pass
+  if (!captions.length && p.aiAnalysis?.words?.length) {
+    const ws = p.aiAnalysis.words;
+    for (let i = 0; i < ws.length; i += 6) {
+      const seg = ws.slice(i, i + 6);
+      captions.push({
+        t: +(+seg[0].s).toFixed(1),
+        d: +((+seg[seg.length - 1].e) - (+seg[0].s)).toFixed(1),
+        text: seg.map(w => w.w).join(' '),
+      });
+    }
+  }
   const scenes = (p.aiAnalysis?.scenes || []).map(s => ({
     n: s.sceneNumber, start: s.startTime, end: s.endTime, title: s.title,
     purpose: s.purpose, emotion: s.emotion, energy: s.energy, editingSpeed: s.editingSpeed,
@@ -29,7 +42,7 @@ function fxContext() {
   const visualClips = p.clips.filter(c => !['music', 'sfx', 'captions'].includes(c.trackId) && !c.fx)
     .map(c => ({ track: c.trackId, t: +c.start.toFixed(1), d: +c.duration.toFixed(1), name: c.name || '' }));
   return {
-    duration: p.duration, aspect: p.video.aspect,
+    duration: Math.max(p.duration || 0, p.aiAnalysis?.totalDuration || 0), aspect: p.video.aspect,
     summary: p.aiAnalysis?.summary || null,
     hook: p.aiAnalysis?.hook || null,
     scenes, silences, captions: captions.slice(0, 120), clips: visualClips.slice(0, 80),
@@ -93,7 +106,8 @@ export async function analyzeFx({ signal } = {}) {
     .filter(e => isFinite(e.start))
     .map(e => ({
       type: e.type || 'other', label: e.label || e.type || 'event',
-      start: Math.max(0, +e.start), end: Math.min(+e.end || +e.start + 1, state.project.duration),
+      start: Math.max(0, +e.start),
+      end: Math.min(+e.end || +e.start + 1, Math.max(state.project.duration, state.project.aiAnalysis?.totalDuration || 0) || (+e.start + 1)),
       confidence: Math.max(0, Math.min(1, +e.confidence || 0.7)),
       effects: (Array.isArray(e.effects) ? e.effects : []).filter(f => FX_IDS.includes(f.fx) && isFinite(f.start)),
       sfx: Array.isArray(e.sfx) ? e.sfx : [],
@@ -152,24 +166,32 @@ export function ensureEffectsTrack() {
  * @param {object} opts {applySfx, applyGrade, colorGrade}
  * @returns {Promise<{fxCount, sfxCount, missingSfx}>}
  */
-export async function applyFxPlan(events, { applySfx = true, applyGrade = true, colorGrade = 'none' } = {}) {
+export async function applyFxPlan(events, { applySfx = true, applyGrade = true, colorGrade = 'none', skipHistory = false } = {}) {
   const p = state.project;
   if (!p || !events.length) return { fxCount: 0, sfxCount: 0, missingSfx: [] };
 
-  // resolve SFX assets BEFORE mutating (async work outside the undo step)
+  // resolve SFX assets BEFORE mutating (async work outside the undo step):
+  // 1) an asset uploaded on the linked material request card wins
+  // 2) otherwise semantic tag search over the library
   const sfxPicks = [];
   const missingSfx = [];
   if (applySfx) {
+    const audioAssets = await listAssets({ kind: 'audio' });
     for (const ev of events) {
       for (const s of ev.sfx || []) {
-        const asset = await findSfxAsset(s.tags || []);
+        let asset = null;
+        if (s.materialId) {
+          const mat = (p.materials || []).find(m => m.id === s.materialId);
+          if (mat?.assetId) asset = audioAssets.find(a => a.id === mat.assetId) || null;
+        }
+        if (!asset) asset = await findSfxAsset(s.tags || []);
         if (asset) sfxPicks.push({ ev, s, asset });
         else missingSfx.push({ tags: s.tags || [], time: s.time ?? ev.start, reason: s.reason || '' });
       }
     }
   }
 
-  pushHistory('AI FX Director');
+  if (!skipHistory) pushHistory('AI FX Director');
   ensureEffectsTrack();
   let fxCount = 0, sfxCount = 0;
 

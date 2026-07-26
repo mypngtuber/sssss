@@ -30,7 +30,7 @@ An AI-powered, production-grade web editor built for **one workflow only**: turn
 - Gemini returns **strict machine-readable JSON only**: word-level transcript, meaning-based scene detection (purpose/emotion/energy/importance/editing speed), **scene scores (★1–5)** with improvement suggestions, **hook evaluation**, silence detection with actions (b-roll/pop/zoom/meme…), **detailed material requests** with generated search queries, B-roll plan, meme placement rules, sound-effect plan, music mood recommendation, scene transitions
 - **Improve Scene** — re-sends ONLY that scene; timeline regenerated only inside that scene's range
 - **Materials Needed queue** — cards with type, rich description, status (Waiting/Uploaded/Skipped/Missing/Ready), **Search** (opens browser with the generated query — never auto-downloads copyrighted media), **Upload**, **Skip**
-- **Generate Full Edit** unlocks when all *required* materials are resolved — one click runs the whole direction: timeline + VFX/SFX + music (the frontend builds everything from the JSON; Gemini never touches the UI)
+- **Execute** unlocks when all *required* materials are resolved — builds the whole edit from the stored plan with no new AI calls (the frontend builds everything from the JSON; Gemini never touches the UI)
 - Retry (2×) + timeout (120 s) + validation + friendly errors; audio & analysis cached in IndexedDB
 
 ### Project Aspect Ratio (new)
@@ -87,16 +87,22 @@ An AI-powered, production-grade web editor built for **one workflow only**: turn
   - image/meme/screenshot → best frame captured as PNG
 - Frame capture and segment trimming available as reusable services
 
-### ⚡ Generate Full Edit — ONE unified director button
-A single click in the AI Director panel performs the complete direction pass:
-1. **1/3 Timeline** — builds the entire edit from the Director analysis (clips, captions, b-roll, memes, transitions)
-2. **2/3 SFX & VFX** — detects events → auto-applies procedural effects, camera moves, smart-searched SFX and the color grade (all as editable clips)
-3. **3/3 Music** — composes the timeline-synced music prompt and shows it in a dialog
-Each stage shows its progress on the button; a failure in one stage never blocks the others; everything stays fully editable and undoable
+### ⚡ THE ONE Director — Analyze once → Requests → Execute
+The AI Director IS the video editor, the SFX/VFX director AND the music director — one entity, one flow:
 
-### 🎇 AI SFX & VFX Director (fused into the ONE director run)
-- Not a separate button anymore — runs automatically as step 2 of **“Generate Full Edit”**
-- Gemini analyzes the project audio + timeline and returns **detected events** (impact / punchline / reveal / transition / hype …) each with **confidence %**, recommended effects, semantic-tag SFX picks and a camera move; events ≥ 50% confidence are auto-applied as **one undo step**
+**1. “Full Analysis” button** — a single pass (with 1/3 → 2/3 → 3/3 progress on the button):
+   - 1/3 analyzes the video (transcript, scenes, hook, silences, material requests)
+   - 2/3 **plans** all effects / SFX / camera moves / color grade against that analysis — planned ONCE and stored on the project, so effects are never planned twice or stacked over old ones
+   - 3/3 composes the music synced to the PLANNED edit (fx accents included)
+
+**2. ONE requests list** — everything the director needs appears as cards in a single queue: images, videos, memes, **missing SFX** (anything the plan needs that isn't in your library, with ready search queries) and **the generated song** (card shows title/genre/BPM with a “View music prompt” button → copy to Suno/Udio, generate, upload back on the same card). Resolve with Search / Upload / Extract-from-Video / Skip.
+
+**3. “Execute” button** — builds the COMPLETE edit in one shot with **NO new AI calls**: timeline (clips, captions, b-roll, memes, transitions, uploaded music) + the stored effects plan (VFX, camera, SFX — uploaded SFX cards are linked to their exact planned moments) + color grade — all as **one undo step**. Re-executing first clears the previous AI-generated clips, so nothing ever duplicates.
+
+Summary cards after analysis show the planned VFX/SFX counts, suggested grade and the composed track; everything stays fully editable.
+
+### 🎇 SFX & VFX planning (inside the ONE analysis)
+- Gemini returns **detected events** (impact / punchline / reveal / transition / hype …) each with **confidence %**, recommended effects, semantic-tag SFX picks and a camera move; the stored plan is applied on Execute (confidence ≥ 40%)
 - **Effects timeline track** — every AI effect becomes a normal clip (`fx` + intensity) on a dedicated "Effects" track: move, trim, delete, retime, change intensity — nothing is locked
 - **Smart SFX engine**: semantic tag search over your SFX library (name + tags scoring); missing SFX are reported, volume in dB per hit
 - **28 procedural GPU/canvas effects** — flash, shockwave, speedlines, fire, lightning, rain, snow, sparks, glitch, chromatic aberration, vignette pulse … all **deterministic (seeded per clip)** so preview === export, and all render in the offline exporter automatically
@@ -106,10 +112,10 @@ Each stage shows its progress on the button; a failure in one stage never blocks
 - **FX Toolbox grid** — manually add any effect at the playhead
 - **Retention analysis** — AI flags boring/slow segments with suggestions
 
-### 🎵 AI Music Director (fused into the ONE director run)
-- Runs automatically as step 3 of **“Generate Full Edit”** — after the timeline and effects exist, so the music prompt is synced to the REAL final edit
-- Timeline-aware **structured music prompt** (max 30 s): timed sections (intro/build/drop/outro) with energy levels, **sync notes for every visual accent** (fx hits, transitions, scene changes), genre + BPM auto-selected from editing speed, energy curve, avoid-list, final polished prompt + Copy
-- Result is **saved on the project** (`musicDirectorResult`) — the “Music Director” button in the AI panel re-opens it anytime (Regenerate available)
+### 🎵 Music composition (inside the ONE analysis)
+- Composed as step 3/3 of Full Analysis, synced to the **planned** edit (scenes + planned fx/sfx accents), so one analysis produces video plan + effects plan + music together
+- Timeline-aware **structured music prompt** (max 30 s): timed sections (intro/build/drop/outro) with energy levels, **sync notes for every visual accent**, genre + BPM auto-selected from editing speed, energy curve, avoid-list, final polished prompt + Copy
+- Saved on the project (`musicDirectorResult`); the generated song appears as a **request card** — view prompt → generate externally → upload → it's placed on the music track on Execute; “Music Director” button re-opens/regenerates anytime
 
 ### 🖼️ AI Layout Director (standalone tab — auto-run)
 - **Own tab** in the right panel; **runs automatically** when opened / when the sampling interval changes (0.25 / 0.5 / 1 / 2 / 5 s)
@@ -199,8 +205,8 @@ js/
 ## 🧭 The Workflow
 1. Upload VTuber green-screen video (defaults auto-applied)
 2. Pick/upload a background (library persists forever)
-3. **Analyze with AI Director** (Gemini) → scenes, scores, hook, materials
-4. Resolve the **Materials Needed** queue (Search / Upload / Skip)
-5. **Generate Full Edit** — ONE click: timeline + VFX/SFX/camera/grade + synced music prompt
+3. **Full Analysis** (ONE pass) → video analysis + effects plan + composed music
+4. Resolve the **ONE requests queue** — images, videos, missing SFX, the generated song (Search / Upload / Extract / Skip)
+5. **Execute** — builds the complete edit: timeline + VFX/SFX/camera/grade + music track (no new AI calls, one undo step)
 6. Fine-tune anything manually (timeline, captions, chroma, audio, effects)
 7. Export MP4 (H.264) / Premiere Package (XML + Media) / FCPXML / `.vtproject`

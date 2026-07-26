@@ -10,14 +10,27 @@ import { state } from '../store.js';
 
 const MAX_MUSIC_SEC = 30;
 
-/** Build a timing map of every musically-relevant event in the edit */
-function timelineEvents() {
+/**
+ * Build a timing map of every musically-relevant event.
+ * @param {object|null} fxPlan — a PLANNED fx result (from the unified director
+ *   analysis) used when the effects aren't on the timeline yet, so the music
+ *   is composed against the SAME planned edit in one pass.
+ */
+function timelineEvents(fxPlan = null) {
   const p = state.project;
   const ev = [];
   for (const c of p.clips) {
     if (c.fx) ev.push({ t: +c.start.toFixed(2), kind: 'vfx', what: c.fx, dur: +c.duration.toFixed(2) });
     else if (c.trackId === 'sfx' && c.assetId) ev.push({ t: +c.start.toFixed(2), kind: 'sfx', what: c.name || 'sfx' });
     else if (c.trackId === 'transitions') ev.push({ t: +c.start.toFixed(2), kind: 'transition', what: c.transitionType || 'fade' });
+  }
+  // planned (not-yet-applied) effects from the unified analysis
+  if (fxPlan?.events?.length) {
+    for (const e of fxPlan.events) {
+      for (const f of e.effects || []) ev.push({ t: +(+f.start).toFixed(2), kind: 'vfx', what: f.fx, dur: +(+f.duration || 0.5).toFixed(2) });
+      for (const s of e.sfx || []) ev.push({ t: +(+s.time || e.start).toFixed(2), kind: 'sfx', what: (s.tags || []).join('/') });
+      if (e.camera) ev.push({ t: +(+e.start).toFixed(2), kind: 'vfx', what: e.camera });
+    }
   }
   // scene boundaries
   for (const s of p.aiAnalysis?.scenes || []) {
@@ -56,13 +69,17 @@ Respond with STRICT JSON ONLY:
  "prompt": "final polished ENGLISH prompt paragraph for the music AI — must mention structure timings, BPM, genre, instruments, accents; ready to copy"
 }`;
 
-export async function generateMusicDirectorPrompt({ signal } = {}) {
+export async function generateMusicDirectorPrompt({ signal, fxPlan = null } = {}) {
   const p = state.project;
   if (!p) throw new Error('No project open');
-  const duration = Math.min(MAX_MUSIC_SEC, Math.ceil(p.duration));
-  const captions = p.clips.filter(c => c.trackId === 'captions' && c.text).map(c => c.text).join(' ').slice(0, 900);
+  const videoDur = Math.max(p.duration || 0, p.aiAnalysis?.totalDuration || 0);
+  const duration = Math.min(MAX_MUSIC_SEC, Math.ceil(videoDur) || MAX_MUSIC_SEC);
+  let captions = p.clips.filter(c => c.trackId === 'captions' && c.text).map(c => c.text).join(' ').slice(0, 900);
+  if (!captions && p.aiAnalysis?.words?.length) {
+    captions = p.aiAnalysis.words.map(w => w.w).join(' ').slice(0, 900);
+  }
   const context = {
-    videoDuration: p.duration,
+    videoDuration: videoDur,
     musicDuration: duration,
     aspect: p.video.aspect,
     summary: p.aiAnalysis?.summary || null,
@@ -71,7 +88,7 @@ export async function generateMusicDirectorPrompt({ signal } = {}) {
       start: s.startTime, end: s.endTime, emotion: s.emotion, energy: s.energy,
       editingSpeed: s.editingSpeed, purpose: s.purpose,
     })).slice(0, 20),
-    events: timelineEvents(),
+    events: timelineEvents(fxPlan),
     colorGrade: p.colorGrade || 'none',
   };
   const raw = await callGemini([{ text: `${MUSIC_DIRECTOR_PROMPT}\n\nFINAL EDIT TIMELINE:\n${JSON.stringify(context)}` }], { signal });
