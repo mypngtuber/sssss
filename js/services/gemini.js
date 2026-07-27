@@ -3,7 +3,7 @@
  * Sends audio to Gemini, receives strict machine-readable JSON,
  * from which the frontend builds the entire timeline.
  */
-import { GEMINI_API_BASE } from '../config.js';
+import { GEMINI_API_BASE, FX_IDS, COLOR_GRADES, SFX_TAGS } from '../config.js';
 import { settings } from '../store.js';
 import { blobToBase64 } from '../utils.js';
 
@@ -29,6 +29,16 @@ TASKS:
 9. MUSIC: musicRecommendation { mood (funny|epic|happy|calm|suspense|action|motivational), reason, changePoints[] }.
 10. TRANSITIONS between scenes: sceneTransitions[]: afterScene, type, duration.
 
+YOU ARE ALSO THE VFX DIRECTOR AND THE MUSIC COMPOSER — the SAME analysis must decide EVERYTHING at once (one integrated edit plan; never leave effects or music for a later pass):
+
+11. VFX & CAMERA PLAN ("fxPlan"): act like an experienced editor — every effect needs a clear editorial REASON (emphasis, retention, comedy beat, impact, pacing). NEVER spam; one clear accent at a time with breathing room.
+   Available procedural fx ids: ${FX_IDS.join(', ')}.
+   Camera fx: shake, zoomPunch, zoomIn, zoomOut, pushIn, pullBack, panLeft, panRight, whipPan, dutch. The rest are overlays.
+   Color grades: ${Object.keys(COLOR_GRADES).join(', ')}.
+   SFX semantic tags: ${SFX_TAGS.join(', ')}.
+   RULES: shake/zoomPunch/impactFrame/flash only at real impact moments; long static stretches (>4s) → subtle pushIn/zoomIn; comedy → comicPop/zoomPunch/flash; epic → glowPulse/pushIn/lensFlare/shake; suspense → vignette/dust/slow pushIn. Durations: impact fx 0.3-0.8s, ambient fx can span a scene, camera moves 1-4s. intensity 20-100 follows scene energy. Every SFX moment gets semantic "tags" for library search. retention[] lists weak moments with a concrete fix.
+12. MUSIC COMPOSITION ("music"): compose ONE structured brief for a generative music AI (Suno/Udio-style), synced to THIS SAME planned edit (scene changes + the fx accents YOU just planned in task 11). Max 30 seconds (if the video is shorter, music length = video length). Timed sections aligned to scene changes/event clusters; every major planned accent (impact, flash, reveal, punchline) gets a musical accent (hit, stab, riser end, drop, silence-cut). Genre from: Epic Cinematic, Anime Battle, Fantasy Adventure, Dark Orchestra, Electronic, Synthwave, Dubstep, EDM, Future Bass, Rock, Metal, Hybrid Trailer, Comedy, Retro Gaming, Chiptune, Lo-fi, Emotional Piano. BPM matches editing speed (comedy 90-120, gaming 130-160, anime battle 150-180, epic 120-150, suspense 70-100).
+
 Output STRICT JSON ONLY. No markdown, no prose, no comments. Schema:
 {
  "language": "ar|en|...",
@@ -42,7 +52,26 @@ Output STRICT JSON ONLY. No markdown, no prose, no comments. Schema:
  "brollPlan": [{...}],
  "soundEffects": [{...}],
  "musicRecommendation": {...},
- "sceneTransitions": [{...}]
+ "sceneTransitions": [{...}],
+ "fxPlan": {
+   "events": [{"type":"punchline|impact|reveal|hook|energySpike|deadMoment|emotionalPeak|transition|other",
+     "label":"short human description","start":sec,"end":sec,"confidence":0-1,
+     "effects":[{"fx":"<fx id>","start":sec,"duration":sec,"intensity":20-100,"reason":"why"}],
+     "sfx":[{"tags":["tag1","tag2"],"time":sec,"volumeDb":-12,"reason":"why"}],
+     "camera":"none|<camera fx id>"}],
+   "colorGrade":"<grade id>","gradeReason":"...",
+   "retention":[{"start":sec,"end":sec,"problem":"...","fix":"..."}],
+   "summary":"1-2 lines about the editing style — same language as the speech"
+ },
+ "music": {
+   "title":"short music title","duration":seconds(<=30),"genre":"...","bpm":number,"mood":"...",
+   "instruments":"comma separated",
+   "sections":[{"start":sec,"end":sec,"label":"Intro/Build/Drop/...","description":"what happens musically","energy":0-100}],
+   "energyCurve":[{"t":sec,"energy":0-100}],
+   "syncNotes":[{"t":sec,"event":"what happens in the video","musicAccent":"what the music must do"}],
+   "avoid":"what to avoid",
+   "prompt":"final polished ENGLISH prompt paragraph for the music AI — structure timings, BPM, genre, instruments, accents; ready to copy"
+ }
 }
 All times in seconds. Everything machine-readable.`;
 
@@ -87,8 +116,8 @@ export async function callGemini(parts, { signal } = {}) {
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
-/** Robust JSON extraction with validation */
-function parseDirectorJson(text) {
+/** Robust JSON extraction with validation (exported for testing) */
+export function parseDirectorJson(text) {
   let raw = text.trim();
   const fence = raw.match(/```(?:json)?\s*([\s\S]*?)```/);
   if (fence) raw = fence[1];
@@ -109,6 +138,37 @@ function parseDirectorJson(text) {
     s.startTime = +s.startTime || 0; s.endTime = +s.endTime || 0;
   });
   data.materials.forEach((m, i) => { m.id = m.id || `mat${i + 1}`; m.status = 'waiting'; m.assetId = null; });
+
+  // ---- fxPlan (decided in the SAME analysis) ----
+  const fp = data.fxPlan || {};
+  const dur = +data.totalDuration || Infinity;
+  data.fxPlan = {
+    events: (Array.isArray(fp.events) ? fp.events : [])
+      .filter(e => isFinite(e.start))
+      .map(e => ({
+        type: e.type || 'other', label: e.label || e.type || 'event',
+        start: Math.max(0, +e.start),
+        end: Math.min(+e.end || +e.start + 1, dur),
+        confidence: Math.max(0, Math.min(1, +e.confidence || 0.7)),
+        effects: (Array.isArray(e.effects) ? e.effects : []).filter(f => FX_IDS.includes(f.fx) && isFinite(f.start)),
+        sfx: Array.isArray(e.sfx) ? e.sfx : [],
+        camera: e.camera && e.camera !== 'none' && FX_IDS.includes(e.camera) ? e.camera : null,
+      })),
+    colorGrade: COLOR_GRADES[fp.colorGrade] ? fp.colorGrade : 'none',
+    gradeReason: fp.gradeReason || '',
+    retention: Array.isArray(fp.retention) ? fp.retention : [],
+    summary: fp.summary || '',
+  };
+
+  // ---- music (composed in the SAME analysis) ----
+  if (data.music && typeof data.music === 'object') {
+    const mu = data.music;
+    mu.duration = Math.min(+mu.duration || 30, 30);
+    mu.sections = Array.isArray(mu.sections) ? mu.sections : [];
+    mu.syncNotes = Array.isArray(mu.syncNotes) ? mu.syncNotes : [];
+    mu.energyCurve = Array.isArray(mu.energyCurve) ? mu.energyCurve : [];
+  } else data.music = null;
+
   return data;
 }
 

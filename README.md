@@ -90,10 +90,11 @@ An AI-powered, production-grade web editor built for **one workflow only**: turn
 ### ⚡ THE ONE Director — Analyze once → Requests → Execute
 The AI Director IS the video editor, the SFX/VFX director AND the music director — one entity, one flow:
 
-**1. “Full Analysis” button** — a single pass (with 1/3 → 2/3 → 3/3 progress on the button):
-   - 1/3 analyzes the video (transcript, scenes, hook, silences, material requests)
-   - 2/3 **plans** all effects / SFX / camera moves / color grade against that analysis — planned ONCE and stored on the project, so effects are never planned twice or stacked over old ones
-   - 3/3 composes the music synced to the PLANNED edit (fx accents included)
+**1. “Full Analysis” button** — **ONE single Gemini call** (`DIRECTOR_PROMPT` tasks 1–12) analyzes the audio ONCE and decides the ENTIRE edit in the same analysis — nothing runs after anything, no results are handed between separate directors:
+   - video analysis: transcript, scenes, hook, silences, material requests, b-roll plan, transitions
+   - the complete **VFX / SFX / camera / color-grade plan** (`fxPlan`) — decided in the same response, stored ONCE on the project, so effects are never planned twice or stacked over old ones
+   - the **composed music brief** (`music`) — written by the same analysis and synced to the fx accents it just planned
+   The response is strictly validated & normalized client-side (unknown fx ids filtered, invalid cameras/grades rejected, confidence clamped, event times capped to the video duration, music capped to 30 s).
 
 **2. ONE requests list** — everything the director needs appears as cards in a single queue: images, videos, memes, **missing SFX** (anything the plan needs that isn't in your library, with ready search queries) and **the generated song** (card shows title/genre/BPM with a “View music prompt” button → copy to Suno/Udio, generate, upload back on the same card). Resolve with Search / Upload / Extract-from-Video / Skip.
 
@@ -113,7 +114,7 @@ Summary cards after analysis show the planned VFX/SFX counts, suggested grade an
 - **Retention analysis** — AI flags boring/slow segments with suggestions
 
 ### 🎵 Music composition (inside the ONE analysis)
-- Composed as step 3/3 of Full Analysis, synced to the **planned** edit (scenes + planned fx/sfx accents), so one analysis produces video plan + effects plan + music together
+- Composed **in the same single Gemini call** as everything else, synced to the **planned** edit (scenes + planned fx/sfx accents) — one analysis produces video plan + effects plan + music together
 - Timeline-aware **structured music prompt** (max 30 s): timed sections (intro/build/drop/outro) with energy levels, **sync notes for every visual accent**, genre + BPM auto-selected from editing speed, energy curve, avoid-list, final polished prompt + Copy
 - Saved on the project (`musicDirectorResult`); the generated song appears as a **request card** — view prompt → generate externally → upload → it's placed on the music track on Execute; “Music Director” button re-opens/regenerates anytime
 
@@ -205,7 +206,7 @@ js/
 ## 🧭 The Workflow
 1. Upload VTuber green-screen video (defaults auto-applied)
 2. Pick/upload a background (library persists forever)
-3. **Full Analysis** (ONE pass) → video analysis + effects plan + composed music
+3. **Full Analysis** (ONE Gemini call — يحلل مرة واحدة ويقرر كل عناصر المونتاج في نفس التحليل) → video analysis + effects plan + composed music, one integrated plan
 4. Resolve the **ONE requests queue** — images, videos, missing SFX, the generated song (Search / Upload / Extract / Skip)
 5. **Execute** — builds the complete edit: timeline + VFX/SFX/camera/grade + music track (no new AI calls, one undo step)
 6. Fine-tune anything manually (timeline, captions, chroma, audio, effects)

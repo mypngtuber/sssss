@@ -91,7 +91,9 @@ Respond with STRICT JSON ONLY:
  "summary": "1-2 lines describing the editing style you applied — same language as the captions"
 }`;
 
-/** Ask Gemini for the full effects plan */
+/** LEGACY — standalone FX analysis call. No longer used by the app:
+ * the unified director (gemini.js DIRECTOR_PROMPT task 11) now plans all
+ * effects inside the SAME single analysis call. Kept only as a fallback API. */
 export async function analyzeFx({ signal } = {}) {
   const context = fxContext();
   const raw = await callGemini([{ text: `${FX_PROMPT}\n\nTIMELINE CONTEXT:\n${JSON.stringify(context)}` }], { signal });

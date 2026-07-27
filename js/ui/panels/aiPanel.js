@@ -1,10 +1,11 @@
 /**
  * aiPanel.js — THE unified AI Director panel.
  * ONE director = video editor + SFX/VFX director + music director:
- * 1) "Full Analysis" — a single pass that analyzes the video, plans ALL
- *    effects/SFX/camera/grade (so nothing is layered twice), composes the
- *    synced music prompt, and turns every need (images, videos, SFX, the
- *    generated song) into ONE materials request list.
+ * 1) "Full Analysis" — ONE Gemini call decides the ENTIRE edit at once:
+ *    video analysis + all effects/SFX/camera/grade + the composed music
+ *    (a single integrated plan — nothing runs after anything, nothing is
+ *    layered twice), and every need (images, videos, SFX, the generated
+ *    song) becomes ONE materials request list.
  * 2) User resolves the request cards (Search / Upload / Extract / Skip).
  * 3) "Execute" — builds the complete edit in one shot: timeline + effects
  *    + SFX + color grade + music, as ONE undo step. Everything editable.
@@ -20,8 +21,7 @@ import { aiPickSegment, extractAudioAsset, captureFrameAsset, saveVideoSegmentAs
 import { db, assetUrl } from '../../services/db.js';
 import { toast, pickFiles, stars } from '../components.js';
 import { renderFxSection, openMusicDirectorDialog } from './fxPanel.js';
-import { analyzeFx, applyFxPlan, findSfxAsset } from '../../services/fxDirector.js';
-import { generateMusicDirectorPrompt } from '../../services/musicDirector.js';
+import { applyFxPlan, findSfxAsset } from '../../services/fxDirector.js';
 
 let busy = false;
 let busyLabel = '';
@@ -317,11 +317,11 @@ function iconForType(type) {
 }
 
 /* ============================================================
- * THE unified analysis — ONE button, ONE director, ONE pass:
- * 1/3 video analysis (transcript, scenes, hook, materials)
- * 2/3 SFX & VFX plan (effects, camera, grade — planned ONCE, stored,
- *     applied later on Execute so nothing ever stacks twice)
- * 3/3 music composition synced to the planned edit
+ * THE unified analysis — ONE director, ONE Gemini call:
+ * the video analysis, the complete VFX/SFX/camera/grade plan AND the
+ * composed music all come back from the SAME analysis (gemini.js
+ * DIRECTOR_PROMPT tasks 1-12). Nothing runs "after" anything —
+ * it is one integrated edit plan decided in one pass.
  * Then every need becomes ONE requests list: images, videos, missing
  * SFX, and the generated song — resolve them, then press Execute.
  * ============================================================ */
@@ -331,10 +331,9 @@ async function runAnalysis(host, ctx2) {
   if (!p.vtuber.assetId) return toast(t('needVtuber'), 'warn');
   if (busy) return;
   busy = true;
-  const stage = (label) => { busyLabel = label; renderAiPanel(host, ctx2); };
+  busyLabel = t('analyzing');
+  renderAiPanel(host, ctx2);
   try {
-    /* ---- 1/3 video analysis ---- */
-    stage(t('anStepVideo'));
     const asset = await db.getAsset(p.vtuber.assetId);
     // cache: reuse previous extraction if same asset
     const cacheKey = `audio_${p.vtuber.assetId}`;
@@ -343,23 +342,23 @@ async function runAnalysis(host, ctx2) {
       audio = await extractAudio(asset.blob);
       await db.kvSet(cacheKey, audio);
     }
+    busyLabel = t('aiWorking');
+    renderAiPanel(host, ctx2);
+
+    /* ---- ONE call: video + fx plan + music, all decided together ---- */
     const analysis = await analyzeAudio(audio.blob, audio.mime);
     if (!analysis.totalDuration) analysis.totalDuration = audio.duration;
     pushHistory('AI Analysis');
     p.aiAnalysis = analysis;
     p.materials = analysis.materials || [];
-    p.fxPlan = null;
-    p.musicDirectorResult = null;
+    p.fxPlan = analysis.fxPlan || null;
+    p.musicDirectorResult = analysis.music || null;
     markDirty();
 
-    /* ---- 2/3 effects & sound design plan (same pass, planned once) ---- */
-    stage(t('anStepFx'));
-    try {
-      const plan = await analyzeFx();
-      p.fxPlan = plan;
-      // SFX the plan needs but the library doesn't have → request cards
+    /* ---- SFX the plan needs but the library doesn't have → request cards ---- */
+    if (p.fxPlan?.events?.length) {
       let sfxIdx = 0;
-      for (const ev of plan.events) {
+      for (const ev of p.fxPlan.events) {
         for (const s of ev.sfx || []) {
           const found = await findSfxAsset(s.tags || []);
           if (found) continue;
@@ -372,29 +371,19 @@ async function runAnalysis(host, ctx2) {
           });
         }
       }
-      markDirty();
-    } catch (e) {
-      toast(`FX: ${String(e.message).slice(0, 100)}`, 'warn');
     }
 
-    /* ---- 3/3 music composition (synced to the planned edit) ---- */
-    stage(t('anStepMusic'));
-    try {
-      const music = await generateMusicDirectorPrompt({ fxPlan: p.fxPlan });
-      p.musicDirectorResult = music;
-      // the generated song = a request card like everything else
-      if (!(p.materials || []).some(m => m.fromMusicDirector)) {
-        p.materials.push({
-          id: 'mat_music_director', type: 'music', priority: 'optional',
-          status: 'waiting', assetId: null, fromMusicDirector: true,
-          description: `🎵 ${music.title || 'Music'} — ${music.genre || ''} · ${music.bpm || ''} BPM · ${music.duration || ''}s`,
-          searchQueries: { google: 'suno ai music generator' },
-        });
-      }
-      markDirty();
-    } catch (e) {
-      toast(`🎵 ${String(e.message).slice(0, 100)}`, 'warn');
+    /* ---- the composed song = a request card like everything else ---- */
+    if (p.musicDirectorResult && !(p.materials || []).some(m => m.fromMusicDirector)) {
+      const music = p.musicDirectorResult;
+      p.materials.push({
+        id: 'mat_music_director', type: 'music', priority: 'optional',
+        status: 'waiting', assetId: null, fromMusicDirector: true,
+        description: `🎵 ${music.title || 'Music'} — ${music.genre || ''} · ${music.bpm || ''} BPM · ${music.duration || ''}s`,
+        searchQueries: { google: 'suno ai music generator' },
+      });
     }
+    markDirty();
 
     await saveProject(true);
     // cache analysis
